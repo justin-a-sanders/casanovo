@@ -30,6 +30,19 @@ from ..denovo.model import DbSpec2Pep, Spec2Pep
 logger = logging.getLogger("casanovo")
 
 
+def _checkpoint_safe_globals():
+    """
+    Allow the path types that older Casanovo checkpoints store in their
+    hyperparameters (the TensorBoard folder) to be loaded with
+    ``torch.load(weights_only=True)``, the default since torch 2.6.
+    """
+    import pathlib
+
+    return torch.serialization.safe_globals(
+        [pathlib.Path, pathlib.PosixPath, pathlib.WindowsPath]
+    )
+
+
 class ModelRunner:
     """A class to run Casanovo models.
 
@@ -371,7 +384,9 @@ class ModelRunner:
                     "is not set in the model runner."
                 )
             else:
-                tb_summarywriter = self.output_dir / "tensorboard"
+                # Store as a string: Path objects in the hyperparameters
+                # can't be loaded with torch.load(weights_only=True).
+                tb_summarywriter = str(self.output_dir / "tensorboard")
 
         model_params = dict(
             dim_model=self.config.dim_model,
@@ -397,6 +412,14 @@ class ModelRunner:
             weight_decay=self.config.weight_decay,
             out_writer=self.writer,
             calculate_precision=self.config.calculate_precision,
+            tag_loss=self.config.tag_loss,
+            abstention_penalty=self.config.abstention_penalty,
+            abstention_quantile=self.config.abstention_quantile,
+            abstention_update_interval=self.config.abstention_update_interval,
+            abstention_quantile_of=self.config.abstention_quantile_of,
+            gap_contiguity=self.config.gap_contiguity,
+            gap_contiguity_detach=self.config.gap_contiguity_detach,
+            save_logits=self.config.save_logits,
         )
 
         # Reconfigurable non-architecture related parameters for a
@@ -417,6 +440,13 @@ class ModelRunner:
             weight_decay=self.config.weight_decay,
             out_writer=self.writer,
             calculate_precision=self.config.calculate_precision,
+            abstention_penalty=self.config.abstention_penalty,
+            abstention_quantile=self.config.abstention_quantile,
+            abstention_update_interval=self.config.abstention_update_interval,
+            abstention_quantile_of=self.config.abstention_quantile_of,
+            gap_contiguity=self.config.gap_contiguity,
+            gap_contiguity_detach=self.config.gap_contiguity_detach,
+            save_logits=self.config.save_logits,
         )
 
         if self.model_filename is None:
@@ -446,9 +476,12 @@ class ModelRunner:
         device = torch.empty(1).device  # Use the default device.
         Model = DbSpec2Pep if db_search else Spec2Pep
         try:
-            self.model = Model.load_from_checkpoint(
-                self.model_filename, map_location=device, **loaded_model_params
-            )
+            with _checkpoint_safe_globals():
+                self.model = Model.load_from_checkpoint(
+                    self.model_filename,
+                    map_location=device,
+                    **loaded_model_params,
+                )
 
             architecture_params = set(model_params.keys()) - set(
                 loaded_model_params.keys()
@@ -465,11 +498,12 @@ class ModelRunner:
             # This only doesn't work if the weights are from an older
             # version.
             try:
-                self.model = Model.load_from_checkpoint(
-                    self.model_filename,
-                    map_location=device,
-                    **model_params,
-                )
+                with _checkpoint_safe_globals():
+                    self.model = Model.load_from_checkpoint(
+                        self.model_filename,
+                        map_location=device,
+                        **model_params,
+                    )
             except RuntimeError:
                 raise RuntimeError(
                     "Weights file incompatible with the current version of "

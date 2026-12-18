@@ -125,6 +125,34 @@ learning_rate: 5e-4
 weight_decay: 1e-5
 # Amount of label smoothing when computing the training loss.
 train_label_smoothing: 0.01
+# Training objective: "none" (cross-entropy over every residue slot) or
+# "abstention" (add a gap token "X" that the model can predict instead of a
+# residue at a fixed cost, so that it learns to predict sequence tags).
+tag_loss: "none"
+# Cost of predicting a gap instead of a residue (abstention only). Gaps are
+# preferred over residues whose cross-entropy exceeds this value.
+abstention_penalty: 1.0
+# If set, ignore abstention_penalty and periodically set the gap cost to this
+# quantile of the per-residue training cross-entropy, e.g. 0.9 means that
+# abstaining only pays off for the 10% of residues the model gets most wrong.
+abstention_quantile:
+# Training steps between updates of the adaptive gap cost.
+abstention_update_interval: 100
+# The per-residue loss whose quantile sets the adaptive gap cost: "expected"
+# (entropy of the model's residue distribution; abstain on the residues the
+# model is least certain about) or "realized" (cross-entropy of the true
+# residue; yields almost no gaps because its tail is confidently wrong
+# predictions).
+abstention_quantile_of: "expected"
+# Discount in [0, 1] of the gap cost after a gap, c_i = c * (1 - lambda *
+# p_gap[i-1]), to favor contiguous gaps (abstention only).
+gap_contiguity: 0.0
+# Stop gradients through p_gap[i-1] in the contiguity discount.
+gap_contiguity_detach: True
+# Save the per-slot token log-probabilities of every predicted spectrum to
+# <output>.logits.h5, for precursor mass-constrained decoding with
+# `python -m casanovo.denovo.mass_decoding` (~6 KB per spectrum).
+save_logits: False
 
 # TRAINING/INFERENCE OPTIONS
 # Number of spectra in one training batch.

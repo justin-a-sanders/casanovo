@@ -1,0 +1,7 @@
+model	correct_all	precision_all	residues_all	correct_at_p95	correct_residues_at_p95
+NAR (greedy)	131984	0.6599	3096467	123777	1640241
+NAR (mass-decoded)	139690	0.6984	3095184	121535	1607321
+NAR tag model (gapped)	140985	0.7049	2638491	110791	1431056
+Casanovo v5.2.2	150236	0.7628	3024532	136618	1842620
+NAR tag model (mass-decoded, gapped)	145821	0.7291	2634230	108458	1397369
+NAR, gapped afterwards	158501	0.7925	2634658	120853	1586074

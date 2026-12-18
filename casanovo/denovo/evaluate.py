@@ -322,3 +322,154 @@ def aa_precision_recall(
     n_aa_correct = sum([score > threshold for score in aa_scores_correct])
     n_aa_predicted = sum([score > threshold for score in aa_scores_all])
     return n_aa_correct / n_aa_predicted, n_aa_correct / n_aa_total
+
+
+# A residue token is an amino acid with optional mass modification(s), or a
+# standalone (N-terminal) modification such as "+43.006-17.027".
+_TOKEN_PATTERN = re.compile(r"(?:[+-]\d*\.?\d+)+|[A-Z](?:[+-]\d*\.?\d+)*")
+
+
+def tokenize_peptide(peptide: str) -> List[str]:
+    """
+    Split a peptide string into residue tokens.
+
+    Parameters
+    ----------
+    peptide : str
+        The peptide sequence, possibly containing gap tokens ("X").
+
+    Returns
+    -------
+    List[str]
+        The residue tokens, e.g. "+42.011PEM+15.995X" ->
+        ["+42.011", "P", "E", "M+15.995", "X"].
+    """
+    return _TOKEN_PATTERN.findall(peptide)
+
+
+def extract_tags(
+    peptide: str,
+    aa_scores: Iterable[float],
+    min_tag_len: int = 1,
+    gap_token: str = "X",
+) -> List[Tuple[str, int, float]]:
+    """
+    Extract the sequence tags from a gapped peptide prediction.
+
+    Tags are the maximal runs of non-gap residues.
+
+    Parameters
+    ----------
+    peptide : str
+        The predicted peptide, with gaps marked by ``gap_token``.
+    aa_scores : Iterable[float]
+        The score of each residue token in ``peptide``.
+    min_tag_len : int
+        The minimum number of residues in a reported tag.
+    gap_token : str
+        The gap token.
+
+    Returns
+    -------
+    List[Tuple[str, int, float]]
+        For each tag: the tag sequence, its start token index in
+        ``peptide``, and its score (the geometric mean of its residue
+        scores).
+    """
+    tokens = tokenize_peptide(peptide)
+    aa_scores = np.asarray(list(aa_scores), dtype=float)
+    if len(tokens) != len(aa_scores):
+        raise ValueError(
+            f"Peptide {peptide} has {len(tokens)} residues but "
+            f"{len(aa_scores)} amino acid scores"
+        )
+    tags, start = [], 0
+    for i in range(len(tokens) + 1):
+        if i == len(tokens) or tokens[i] == gap_token:
+            if i - start >= min_tag_len and i > start:
+                scores = np.clip(aa_scores[start:i], 1e-10, None)
+                tags.append(
+                    (
+                        "".join(tokens[start:i]),
+                        start,
+                        float(np.exp(np.mean(np.log(scores)))),
+                    )
+                )
+            start = i + 1
+    return tags
+
+
+def tag_match(tag: str, true_peptide: str) -> bool:
+    """
+    Check whether a tag exactly matches a contiguous part of a peptide.
+
+    Matching is done on residue tokens, with I and L considered equal.
+
+    Parameters
+    ----------
+    tag : str
+        The predicted sequence tag (without gaps).
+    true_peptide : str
+        The ground truth peptide.
+
+    Returns
+    -------
+    bool
+        Whether ``tag`` is a contiguous subsequence of ``true_peptide``.
+    """
+    tag_tokens = tokenize_peptide(tag.replace("I", "L"))
+    true_tokens = tokenize_peptide(true_peptide.replace("I", "L"))
+    n = len(tag_tokens)
+    if n == 0:
+        return False
+    return any(
+        true_tokens[i : i + n] == tag_tokens
+        for i in range(len(true_tokens) - n + 1)
+    )
+
+
+def aa_match_positional(
+    true_peptide: str,
+    pred_peptide: str,
+    from_c_term: bool = True,
+    gap_token: str = "X",
+) -> Tuple[np.ndarray, bool]:
+    """
+    Match predicted to true residues by position.
+
+    This is the natural matching for the non-autoregressive model, where
+    each decoder slot predicts the residue at a fixed position. Mass-based
+    matching (``aa_match``) does not apply to gapped predictions because the
+    gap masses are unknown.
+
+    Parameters
+    ----------
+    true_peptide : str
+        The ground truth peptide.
+    pred_peptide : str
+        The predicted peptide, possibly with gaps.
+    from_c_term : bool
+        Align positions from the C-terminus (the decoding order of a
+        reversed decoder) rather than from the N-terminus.
+    gap_token : str
+        The gap token.
+
+    Returns
+    -------
+    aa_matches : np.ndarray of length len(pred_peptide tokens)
+        Whether each predicted residue matches the true residue at the
+        same position; gaps are never matches.
+    pep_match : bool
+        Whether the full peptide is predicted correctly without gaps.
+    """
+    true_tokens = tokenize_peptide(true_peptide.replace("I", "L"))
+    pred_tokens = tokenize_peptide(pred_peptide.replace("I", "L"))
+    n_pred, n_true = len(pred_tokens), len(true_tokens)
+    offset = n_true - n_pred if from_c_term else 0
+    aa_matches = np.zeros(n_pred, dtype=bool)
+    for i, token in enumerate(pred_tokens):
+        j = i + offset
+        if token != gap_token and 0 <= j < n_true:
+            aa_matches[i] = token == true_tokens[j]
+    pep_match = n_pred == n_true and bool(aa_matches.all())
+    return aa_matches, pep_match
