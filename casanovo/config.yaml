@@ -133,6 +133,33 @@ learning_rate: 5e-4
 weight_decay: 1e-5
 # Amount of label smoothing when computing the training loss.
 train_label_smoothing: 0.01
+# Training objective: "none" (standard cross-entropy) or "abstention" (add a
+# gap token "X" that the model can predict instead of a residue at a cost, so
+# that it learns to predict sequence tags; adds "X" to the vocabulary).
+tag_loss: "none"
+# Cost of predicting a gap instead of a residue (abstention only). Ignored if
+# abstention_quantile is set.
+abstention_penalty: 1.0
+# If set, periodically set the gap cost to this quantile of the per-residue
+# training loss, e.g. 0.9: abstaining only pays off for the 10% of residues
+# with the highest loss.
+abstention_quantile: 0.9
+# Training steps between updates of the adaptive gap cost.
+abstention_update_interval: 100
+# The per-residue loss whose quantile sets the adaptive gap cost: "expected"
+# (entropy of the model's residue distribution) or "realized" (cross-entropy
+# of the true residue; yields almost no gaps in practice).
+abstention_quantile_of: "expected"
+# Discount in [0, 1] of the gap cost after a gap, c_i = c * (1 - lambda *
+# p_gap[i-1]), to favor contiguous gaps.
+gap_contiguity: 0.5
+# Stop gradients through p_gap[i-1] in the contiguity discount.
+gap_contiguity_detach: true
+# Feed predicted gaps back as decoder inputs during training (two decoder
+# passes), matching inference where a predicted gap is the next input.
+gap_self_conditioning: true
+# Fraction of residue decoder inputs randomly replaced by gaps in training.
+gap_input_rate: 0.0
 
 # TRAINING/INFERENCE OPTIONS
 # Number of spectra in one training batch.

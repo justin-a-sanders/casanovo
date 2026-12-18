@@ -22,6 +22,9 @@ from . import evaluate
 
 logger = logging.getLogger("casanovo")
 
+GAP_TOKEN = "X"
+TAG_LOSSES = ("none", "abstention")
+
 
 class Spec2Pep(pl.LightningModule):
     """
@@ -83,6 +86,34 @@ class Spec2Pep(pl.LightningModule):
         This is expensive.
     tokenizer: PeptideTokenizer | None
         Tokenizer object to process peptide sequences.
+    tag_loss : str
+        The training objective. "none": standard cross-entropy.
+        "abstention": the model can predict the gap token "X" (which must
+        be in the tokenizer) instead of a residue at a cost, so that it
+        learns to predict sequence tags directly (see
+        ``_compute_abstention_loss``).
+    abstention_penalty : float
+        The fixed gap cost c (if ``abstention_quantile`` is None).
+    abstention_quantile : Optional[float]
+        If set, c is periodically set to this quantile of the per-residue
+        training loss.
+    abstention_update_interval : int
+        Training steps between updates of the adaptive c.
+    abstention_quantile_of : str
+        "expected" (entropy of the residue distribution) or "realized"
+        (cross-entropy of the true residue) per-residue loss for the
+        adaptive c.
+    gap_contiguity : float
+        lambda in [0, 1]: the gap cost after a gap is c * (1 - lambda *
+        p_gap[i - 1]), favoring contiguous gaps.
+    gap_contiguity_detach : bool
+        Stop gradients through p_gap[i - 1] in the contiguity term.
+    gap_self_conditioning : bool
+        During training, replace the decoder inputs at positions where the
+        model predicts a gap by the gap token (see ``_abstention_step``).
+    gap_input_rate : float
+        Fraction of residue decoder inputs randomly replaced by the gap
+        token during training.
     **kwargs : Dict
         Additional keyword arguments passed to the Adam optimizer.
     """
@@ -107,6 +138,15 @@ class Spec2Pep(pl.LightningModule):
         out_writer: Optional[ms_io.MztabWriter] = None,
         calculate_precision: bool = False,
         tokenizer: PeptideTokenizer | None = None,
+        tag_loss: str = "none",
+        abstention_penalty: float = 1.0,
+        abstention_quantile: Optional[float] = None,
+        abstention_update_interval: int = 100,
+        abstention_quantile_of: str = "expected",
+        gap_contiguity: float = 0.0,
+        gap_contiguity_detach: bool = True,
+        gap_self_conditioning: bool = True,
+        gap_input_rate: float = 0.0,
         **kwargs: Dict,
     ):
         super().__init__()
@@ -158,6 +198,56 @@ class Spec2Pep(pl.LightningModule):
         self.n_beams = n_beams
         self.top_match = top_match
         self.stop_token = self.tokenizer.stop_int
+
+        # Sequence tag training with a gap token.
+        if tag_loss not in TAG_LOSSES:
+            raise ValueError(
+                f"Unknown tag_loss '{tag_loss}'; expected one of {TAG_LOSSES}"
+            )
+        if not 0 <= gap_contiguity <= 1:
+            raise ValueError("gap_contiguity must be in [0, 1]")
+        if abstention_quantile is not None and not 0 < abstention_quantile < 1:
+            raise ValueError("abstention_quantile must be in (0, 1)")
+        if abstention_update_interval < 1:
+            raise ValueError("abstention_update_interval must be >= 1")
+        if abstention_quantile_of not in ("expected", "realized"):
+            raise ValueError(
+                "abstention_quantile_of must be 'expected' or 'realized'"
+            )
+        if not 0 <= gap_input_rate < 1:
+            raise ValueError("gap_input_rate must be in [0, 1)")
+        self.tag_loss = tag_loss
+        self.abstention_penalty = abstention_penalty
+        self.abstention_quantile = abstention_quantile
+        self.abstention_update_interval = abstention_update_interval
+        self.abstention_quantile_of = abstention_quantile_of
+        self.gap_contiguity = gap_contiguity
+        self.gap_contiguity_detach = gap_contiguity_detach
+        self.gap_self_conditioning = gap_self_conditioning
+        self.gap_input_rate = gap_input_rate
+        self.gap_idx = self.tokenizer.index.get(GAP_TOKEN)
+        if tag_loss == "abstention":
+            if self.gap_idx is None:
+                raise ValueError(
+                    f"tag_loss='abstention' requires the gap token "
+                    f"'{GAP_TOKEN}' in the tokenizer residues"
+                )
+            self.register_buffer(
+                "_non_gap_idx",
+                torch.tensor(
+                    [i for i in range(self.vocab_size) if i != self.gap_idx]
+                ),
+                persistent=False,
+            )
+            # The current (possibly adaptive) gap cost, saved in
+            # checkpoints.
+            self.register_buffer(
+                "abstention_c", torch.tensor(float(abstention_penalty))
+            )
+            self.register_buffer(
+                "abstention_c_initialized", torch.tensor(False)
+            )
+            self._c_quantile_sum, self._c_quantile_n = 0.0, 0
 
         # Logging.
         self.calculate_precision = calculate_precision
@@ -804,6 +894,188 @@ class Spec2Pep(pl.LightningModule):
         )
         return scores, tokens
 
+    def _abstention_step(
+        self, batch: Dict[str, torch.Tensor], train: bool
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor], int]:
+        """
+        Compute the gap (abstention) loss for a batch with teacher forcing.
+
+        The model may predict the gap token "X" instead of a residue. To
+        match inference, where a predicted gap is fed back as the next
+        decoder input, the decoder inputs at positions where the model
+        abstains are replaced by the gap token (self-conditioning): a
+        first pass without gradients finds the positions where the gap is
+        the most likely prediction, and the second pass, which computes the
+        loss, conditions on gaps there. Subsequent residues thus learn to
+        be predicted given an unknown preceding residue, approximating the
+        marginal rather than the conditional likelihood. Additionally,
+        ``gap_input_rate`` of the residue inputs are replaced by gaps at
+        random (training only).
+
+        Returns
+        -------
+        loss : torch.Tensor
+            The loss.
+        stats : Dict[str, torch.Tensor]
+            Detached diagnostics.
+        batch_size : int
+            The number of predicted tokens (for logging).
+        """
+        mzs, ints, precursors, truth = self._process_batch(batch)
+        memories, mem_masks = self.encoder(mzs, ints)
+        is_res = (truth != 0) & (truth != self.stop_token)
+        inputs = truth
+        if self.gap_self_conditioning:
+            with torch.no_grad():
+                pred = self.decoder(
+                    tokens=truth,
+                    memory=memories,
+                    memory_key_padding_mask=mem_masks,
+                    precursors=precursors,
+                )[:, :-1, :]
+                gap_in = is_res & (pred.argmax(-1) == self.gap_idx)
+            inputs = torch.where(gap_in, self.gap_idx, inputs)
+        if train and self.gap_input_rate > 0:
+            rand = torch.rand(truth.shape, device=truth.device)
+            gap_in = is_res & (rand < self.gap_input_rate)
+            inputs = torch.where(gap_in, self.gap_idx, inputs)
+        logits = self.decoder(
+            tokens=inputs,
+            memory=memories,
+            memory_key_padding_mask=mem_masks,
+            precursors=precursors,
+        )[:, :-1, :]
+        loss, stats = self._compute_abstention_loss(
+            logits,
+            truth,
+            self.celoss.label_smoothing if train else 0.0,
+            update_c=train,
+        )
+        stats["gap_input_rate"] = (inputs == self.gap_idx)[is_res].float().mean()
+        return loss, stats, int((truth != 0).sum())
+
+    def _compute_abstention_loss(
+        self,
+        logits: torch.Tensor,
+        truth: torch.Tensor,
+        label_smoothing: float = 0.0,
+        update_c: bool = False,
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        """
+        The risk-with-abstention loss.
+
+        At each residue position i the loss is
+
+            (1 - p_X) * -ln(p_y) + c_i * p_X,
+            c_i = c * (1 - lambda * p_X[i - 1]),
+
+        where p_X is the probability of the gap token and p_y the
+        probability of the true residue renormalized over the non-gap
+        tokens. The stop position uses the plain cross-entropy over the
+        full vocabulary (the model cannot abstain from ending the
+        peptide). With ``abstention_quantile``, c tracks that quantile of
+        the per-residue expected (or realized) cross-entropy.
+
+        Parameters
+        ----------
+        logits : torch.Tensor of shape (n_spectra, length, vocab_size)
+            The decoder output, aligned with ``truth``.
+        truth : torch.Tensor of shape (n_spectra, length)
+            The target tokens (0 = padding).
+        label_smoothing : float
+            The label smoothing factor.
+        update_c : bool
+            Update the adaptive gap cost from this batch (training only).
+
+        Returns
+        -------
+        loss : torch.Tensor
+            The mean loss over non-padding positions.
+        stats : Dict[str, torch.Tensor]
+            Detached diagnostics.
+        """
+        valid = truth != 0
+        n_valid = valid.sum().clamp(min=1)
+        is_res = valid & (truth != self.stop_token)
+        ce_full = torch.nn.functional.cross_entropy(
+            logits.transpose(1, 2),
+            truth,
+            ignore_index=0,
+            label_smoothing=label_smoothing,
+            reduction="none",
+        )
+        logits_ng = logits.index_select(-1, self._non_gap_idx)
+        truth_ng = truth - (truth > self.gap_idx).long()
+        ce_ng = torch.nn.functional.cross_entropy(
+            logits_ng.transpose(1, 2),
+            truth_ng,
+            ignore_index=0,
+            label_smoothing=label_smoothing,
+            reduction="none",
+        )
+        p_gap = torch.softmax(logits, dim=-1)[..., self.gap_idx]
+        p_prev = torch.nn.functional.pad(p_gap[:, :-1], (1, 0))
+        if self.gap_contiguity_detach:
+            p_prev = p_prev.detach()
+        if self.abstention_quantile is None:
+            c = self.abstention_penalty
+        else:
+            if update_c:
+                with torch.no_grad():
+                    if self.abstention_quantile_of == "expected":
+                        log_q = torch.log_softmax(logits_ng, dim=-1)
+                        res_loss_c = -(log_q.exp() * log_q).sum(dim=-1)
+                    else:
+                        res_loss_c = ce_ng
+                self._update_abstention_c(res_loss_c[is_res])
+            c = self.abstention_c
+        cost = c * (1 - self.gap_contiguity * p_prev)
+        res_loss = (1 - p_gap) * ce_ng + cost * p_gap
+        per_pos = torch.where(is_res, res_loss, ce_full)
+        loss = per_pos[valid].sum() / n_valid
+
+        with torch.no_grad():
+            n_res = is_res.sum().clamp(min=1)
+            stats = dict(
+                p_gap=p_gap[is_res].sum() / n_res,
+                gap_rate=(logits.argmax(-1) == self.gap_idx)[is_res].sum()
+                / n_res,
+                ce=((1 - p_gap) * ce_ng)[is_res].sum() / n_res,
+                abstention_c=torch.as_tensor(c, dtype=torch.float),
+            )
+        return loss, stats
+
+    def _update_abstention_c(self, res_loss: torch.Tensor) -> None:
+        """
+        Update the adaptive gap cost from a batch of residue losses.
+
+        The per-batch quantile is accumulated; c is set on the first call
+        and then every ``abstention_update_interval`` calls to the mean
+        accumulated quantile, averaged across devices.
+        """
+        if res_loss.numel() > 0:
+            q = torch.quantile(res_loss.float(), self.abstention_quantile)
+        else:
+            q = self.abstention_c.clone()
+        self._c_quantile_sum = self._c_quantile_sum + q
+        self._c_quantile_n += 1
+        if (
+            bool(self.abstention_c_initialized)
+            and self._c_quantile_n < self.abstention_update_interval
+        ):
+            return
+        new_c = self._c_quantile_sum / self._c_quantile_n
+        if (
+            torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+        ):
+            new_c = new_c.clone()
+            torch.distributed.all_reduce(new_c)
+            new_c /= torch.distributed.get_world_size()
+        self.abstention_c.fill_(new_c.item())
+        self.abstention_c_initialized.fill_(True)
+        self._c_quantile_sum, self._c_quantile_n = 0.0, 0
+
     def training_step(
         self,
         batch: Dict[str, torch.Tensor],
@@ -826,16 +1098,29 @@ class Spec2Pep(pl.LightningModule):
         torch.Tensor
             The loss of the training step.
         """
-        pred, truth = self._forward_step(batch)
-        pred = pred[:, :-1, :].reshape(-1, self.vocab_size)
-        loss = self.celoss(pred, truth.flatten())
+        if self.tag_loss == "abstention":
+            loss, stats, batch_size = self._abstention_step(batch, train=True)
+            for key, value in stats.items():
+                self.log(
+                    f"train_{key}",
+                    value,
+                    on_step=False,
+                    on_epoch=True,
+                    sync_dist=True,
+                    batch_size=batch_size,
+                )
+        else:
+            pred, truth = self._forward_step(batch)
+            pred = pred[:, :-1, :].reshape(-1, self.vocab_size)
+            loss = self.celoss(pred, truth.flatten())
+            batch_size = pred.shape[0]
         self.log(
             "train_CELoss",
             loss.detach(),
             on_step=False,
             on_epoch=True,
             sync_dist=True,
-            batch_size=pred.shape[0],
+            batch_size=batch_size,
         )
         return loss
 
@@ -869,11 +1154,15 @@ class Spec2Pep(pl.LightningModule):
         torch.Tensor
             The loss of the validation step.
         """
-        pred, truth = self._forward_step(batch)
-        pred = pred[:, :-1, :].reshape(-1, self.vocab_size)
-        loss = self.val_celoss(pred, truth.flatten())
+        stats = {}
+        if self.tag_loss == "abstention":
+            loss, stats, batch_size = self._abstention_step(batch, train=False)
+        else:
+            pred, truth = self._forward_step(batch)
+            pred = pred[:, :-1, :].reshape(-1, self.vocab_size)
+            loss = self.val_celoss(pred, truth.flatten())
+            batch_size = pred.shape[0]
 
-        batch_size = pred.shape[0]
         log_kwargs = dict(
             add_dataloader_idx=False,
             on_step=False,
@@ -894,6 +1183,8 @@ class Spec2Pep(pl.LightningModule):
             # Contributes to the aggregate ``valid_CELoss`` monitored by
             # ModelCheckpoint for best-checkpoint selection.
             self.log("valid_CELoss", loss.detach(), **log_kwargs)
+            for key, value in stats.items():
+                self.log(f"valid_{key}", value, **log_kwargs)
 
         if not self.calculate_precision or not is_main:
             return loss

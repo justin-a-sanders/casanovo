@@ -23,7 +23,7 @@ from ..config import Config
 from ..data import db_utils, ms_io
 from ..denovo.dataloaders import DeNovoDataModule
 from ..denovo.evaluate import aa_match_batch, aa_match_metrics
-from ..denovo.model import DbSpec2Pep, Spec2Pep
+from ..denovo.model import GAP_TOKEN, DbSpec2Pep, Spec2Pep
 
 logger = logging.getLogger("casanovo")
 
@@ -443,8 +443,12 @@ class ModelRunner:
         else:
             tokenizer_clss = PeptideTokenizer
 
+        residues = self.config.residues
+        if self.config.tag_loss == "abstention":
+            # The gap token: an unknown residue (its mass is not used).
+            residues = {**residues, GAP_TOKEN: 0.0}
         self.tokenizer = tokenizer_clss(
-            residues=self.config.residues,
+            residues=residues,
             replace_isoleucine_with_leucine=self.config.replace_isoleucine_with_leucine,
             reverse=True,
             start_token=None,
@@ -488,6 +492,15 @@ class ModelRunner:
             calculate_precision=self.config.calculate_precision,
             out_writer=self.writer,
             tokenizer=tokenizer,
+            tag_loss=self.config.tag_loss,
+            abstention_penalty=self.config.abstention_penalty,
+            abstention_quantile=self.config.abstention_quantile,
+            abstention_update_interval=self.config.abstention_update_interval,
+            abstention_quantile_of=self.config.abstention_quantile_of,
+            gap_contiguity=self.config.gap_contiguity,
+            gap_contiguity_detach=self.config.gap_contiguity_detach,
+            gap_self_conditioning=self.config.gap_self_conditioning,
+            gap_input_rate=self.config.gap_input_rate,
         )
 
         # Reconfigurable non-architecture related parameters for a
@@ -505,6 +518,14 @@ class ModelRunner:
             train_label_smoothing=self.config.train_label_smoothing,
             calculate_precision=self.config.calculate_precision,
             out_writer=self.writer,
+            abstention_penalty=self.config.abstention_penalty,
+            abstention_quantile=self.config.abstention_quantile,
+            abstention_update_interval=self.config.abstention_update_interval,
+            abstention_quantile_of=self.config.abstention_quantile_of,
+            gap_contiguity=self.config.gap_contiguity,
+            gap_contiguity_detach=self.config.gap_contiguity_detach,
+            gap_self_conditioning=self.config.gap_self_conditioning,
+            gap_input_rate=self.config.gap_input_rate,
         )
 
         if self.model_filename is None:
